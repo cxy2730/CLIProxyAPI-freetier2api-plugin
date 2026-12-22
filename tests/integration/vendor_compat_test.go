@@ -11,7 +11,7 @@ import (
 	"freetier2api-plugin/internal/core"
 )
 
-// TestVendorRegistryCompatibility 锁定 15 个供应商实例的对外身份与顺序。
+// TestVendorRegistryCompatibility 锁定 16 个供应商实例的对外身份与顺序。
 func TestVendorRegistryCompatibility(t *testing.T) {
 	installFakeHost(t)
 	setupTestPlugin(t)
@@ -31,6 +31,7 @@ func TestVendorRegistryCompatibility(t *testing.T) {
 		{"raccoon", "小浣熊", ""},
 		{"traecn", "Trae 国内版", "cn"},
 		{"traeglobal", "Trae 国际版", "global"},
+		{"traecli", "TRAE CLI（本地 ACP）", ""},
 		{"workbuddycn", "WorkBuddy 国内版", "cn"},
 		{"workbuddyglobal", "WorkBuddy 国际版", "global"},
 		{"zcodecn", "ZCode 国内版", "cn"},
@@ -91,6 +92,7 @@ func TestVendorCapabilities(t *testing.T) {
 		// tasks 是「接口能力」而不是「本区域有族」：国际版实现了 TaskCatalogProvider
 		// 但 TaskSpecs() 返回空（活动福利只在国内版），与 checkin 同一种约定。
 		"traeglobal":      {credits: true, login: true, refresh: true, quota: true, checkin: true, tasks: true, merge: true, configure: true},
+		"traecli":         {login: true, quota: true, configure: true},
 		"workbuddycn":     {credits: true, login: true, refresh: true, quota: true, checkin: true, tasks: true, models: true, merge: true, configure: true, console: true},
 		"workbuddyglobal": {credits: true, login: true, refresh: true, quota: true, checkin: true, tasks: true, models: true, merge: true, configure: true, console: true},
 		"zcodecn":         {credits: true, login: true, refresh: true, quota: true, merge: true, configure: true, authMode: "oauth"},
