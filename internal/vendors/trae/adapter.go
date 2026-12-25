@@ -12,6 +12,7 @@ import (
 
 	"freetier2api-plugin/cpasdk/pluginapi"
 	"freetier2api-plugin/internal/core"
+	"freetier2api-plugin/internal/logger"
 )
 
 type adapter struct {
@@ -201,19 +202,50 @@ func (v *adapter) ModelCredits() map[string]string {
 
 // ---- 执行 ----
 
+func (v *adapter) canAgentV3Fallback(cfg Config) bool {
+	return cfg.Region == RegionCN && cfg.VendorID == VendorIDCN
+}
+
 func (v *adapter) Execute(ctx context.Context, cred *core.Credential, req *core.ExecuteRequest) (*pluginapi.ExecutorResponse, error) {
 	native, errNative := v.Native(cred)
 	if errNative != nil {
 		return nil, errNative
 	}
+	cfg := v.profile()
+	reqBody := req.Payload
+
+	// CN 账号已知处于 4011 限制期（1 小时内记忆）：优先走官方 Agent 任务通道，失败再回原通道。
+	if v.canAgentV3Fallback(cfg) && agentV3IsPreferred(agentV3PreferredKey(native)) {
+		if payload, errV3 := agentV3Execute(ctx, native, cfg, reqBody, &v.catalog, nil, nil); errV3 == nil {
+			return &pluginapi.ExecutorResponse{
+				Payload: payload,
+				Headers: map[string][]string{"Content-Type": {core.ContentTypeJSON}},
+			}, nil
+		} else {
+			agentV3SetPreferred(agentV3PreferredKey(native), false)
+		}
+	}
+
 	payload, errChat := Chat(ctx, "", ChatRequest{
 		Credential: native,
-		Profile:    v.profile(),
-		Body:       req.Payload,
+		Profile:    cfg,
+		Body:       reqBody,
 		Stream:     false,
 		catalog:    &v.catalog,
 	})
 	if errChat != nil {
+		if v.canAgentV3Fallback(cfg) && isTraeChannelRefused(errChat) {
+			if v3Payload, errV3 := agentV3Execute(ctx, native, cfg, reqBody, &v.catalog, nil, nil); errV3 == nil {
+				agentV3SetPreferred(agentV3PreferredKey(native), true)
+				logAgentV3Fallback(errChat.Error())
+				return &pluginapi.ExecutorResponse{
+					Payload: v3Payload,
+					Headers: map[string][]string{"Content-Type": {core.ContentTypeJSON}},
+				}, nil
+			} else {
+				logger.Info("trae：Agent 任务回退也失败：%v", errV3)
+			}
+		}
 		return nil, core.ToPluginError(errChat)
 	}
 	return &pluginapi.ExecutorResponse{
@@ -227,13 +259,43 @@ func (v *adapter) ExecuteStream(ctx context.Context, cred *core.Credential, req 
 	if errNative != nil {
 		return errNative
 	}
-	return ChatStream(ctx, "", ChatRequest{
+	cfg := v.profile()
+	reqBody := req.Payload
+
+	if v.canAgentV3Fallback(cfg) && agentV3IsPreferred(agentV3PreferredKey(native)) {
+		var emitted int
+		if _, errV3 := agentV3Execute(ctx, native, cfg, reqBody, &v.catalog, sink.Emit, &emitted); errV3 == nil {
+			return nil
+		} else if emitted > 0 {
+			return errV3
+		}
+		agentV3SetPreferred(agentV3PreferredKey(native), false)
+	}
+
+	var emitted int
+	errStream := ChatStream(ctx, "", ChatRequest{
 		Credential: native,
-		Profile:    v.profile(),
-		Body:       req.Payload,
+		Profile:    cfg,
+		Body:       reqBody,
 		Stream:     true,
 		catalog:    &v.catalog,
-	}, sink.Emit)
+	}, func(chunk []byte) error {
+		emitted++
+		return sink.Emit(chunk)
+	})
+	if errStream != nil {
+		// 只有尚未向客户端投递过任何块时才可安全回退，避免重复输出
+		if v.canAgentV3Fallback(cfg) && emitted == 0 && isTraeChannelRefused(errStream) {
+			if _, errV3 := agentV3Execute(ctx, native, cfg, reqBody, &v.catalog, sink.Emit, &emitted); errV3 == nil {
+				agentV3SetPreferred(agentV3PreferredKey(native), true)
+				logAgentV3Fallback(errStream.Error())
+				return nil
+			} else {
+				logger.Info("trae：Agent 任务流式回退也失败：%v", errV3)
+			}
+		}
+	}
+	return errStream
 }
 
 // ---- 额度与签到 ----
