@@ -22,9 +22,18 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
-
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"math/big"
+	"net/url"
+	"sync"
+	"freetier2api-plugin/internal/logger"
 )
 
 // ---- 端点与实例 profile ----
@@ -895,4 +904,916 @@ func openAIToolCalls(calls []textToolCall, stream bool) []map[string]any {
 		out = append(out, item)
 	}
 	return out
+}
+
+// ---- Trae Agent 任务通道回退（agent-v3 / create_agent_task） ----
+// 本文件实现 Trae CN 官方客户端同款 Agent 任务通道（/api/agent/v3/create_agent_task）。
+//
+// 背景：Trae CN 对部分账号在辅助对话接口（llm_raw_chat / llm_utils_chat）上施加
+// ABNORMAL_ACCOUNT_LIMIT（业务码 4011），但官方客户端走的 Agent 任务通道并不限流。
+// 协议要点（对齐 opencode-trae-auth agentv3 与官方客户端抓包）：
+//   - body 用客户端 BASE_KEY 前 8 字节与随机 8 字节 pin XOR 派生的 AES-256-GCM 加密，
+//     X-Requested-At 秒时间戳作 AAD，发送 base64(nonce‖ciphertext‖tag)；
+//   - 版本头 3.4.44 / 20261222（body ide_version 同步），聊天用 15 位 deviceId + 64 位 hex machineId；
+//   - 必须同时携带 X-Helios 与 X-Medusa（上游 12-26 风控门，缺一个回 403 code=4011 U002）；
+//   - available_tool_list 补足 16 槽，mcp_tool_name 为 map，config_name/model_name 用基础名（去 -max/__dev/__max）。
+
+
+const (
+	agentV3ChatHost = "https://api5-normal.mchost.guru"
+	agentV3ChatPath = "/api/agent/v3/create_agent_task"
+	agentV3Ver      = "3.4.44"
+	agentV3VerCode  = "20261222"
+	agentV3BaseKey  = "6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955"
+)
+
+var errAgentV3Skip = errors.New("trae agent-v3 不支持当前输入形态")
+
+var agentV3PrefState = struct {
+	sync.Mutex
+	m map[string]time.Time
+}{m: make(map[string]time.Time)}
+
+func agentV3IsPreferred(key string) bool {
+	if key == "" {
+		return false
+	}
+	agentV3PrefState.Lock()
+	defer agentV3PrefState.Unlock()
+	exp, ok := agentV3PrefState.m[key]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(agentV3PrefState.m, key)
+		return false
+	}
+	return true
+}
+
+func agentV3SetPreferred(key string, on bool) {
+	if key == "" {
+		return
+	}
+	agentV3PrefState.Lock()
+	defer agentV3PrefState.Unlock()
+	if !on {
+		delete(agentV3PrefState.m, key)
+		return
+	}
+	agentV3PrefState.m[key] = time.Now().Add(time.Hour)
+}
+
+func isTraeChannelRefused(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "4011") || strings.Contains(s, "access_rejected") ||
+		strings.Contains(s, "rate limit") || strings.Contains(s, "1005")
+}
+
+// agentV3UserID 取上游真实用户 ID（JWT data.id 最可靠，回退剥 vendor 前缀的 UID）。
+func agentV3UserID(cred *Credential) string {
+	parts := strings.Split(cred.AccessToken, ".")
+	if len(parts) >= 2 {
+		b, err := base64.RawURLEncoding.DecodeString(parts[1] + strings.Repeat("=", (4-len(parts[1])%4)%4))
+		if err == nil {
+			var p struct {
+				Data struct {
+					ID any `json:"id"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(b, &p) == nil {
+				switch v := p.Data.ID.(type) {
+				case string:
+					if v != "" {
+						return v
+					}
+				case float64:
+					return fmt.Sprintf("%.0f", v)
+				}
+			}
+		}
+	}
+	return bareUserID(cred.UID, VendorIDCN)
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isHexLen(s string, n int) bool {
+	if len(s) != n {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+// agentV3ChatDevice 对齐官方聊天设备形态（15 位数字 + 64 位 hex）。
+func agentV3ChatDevice(cred *Credential, uid string) (string, string) {
+	rawDev := strings.TrimSpace(cred.DeviceID)
+	dev := rawDev
+	if !(len(dev) == 15 && isAllDigits(dev)) {
+		sum := sha256.Sum256([]byte("trae-cn-device\x00" + rawDev + "\x00" + uid))
+		h := hex.EncodeToString(sum[:])
+		n, ok := new(big.Int).SetString(h[:30], 16)
+		if !ok {
+			n = big.NewInt(1)
+		}
+		m := new(big.Int).Mod(n, big.NewInt(900000000000000))
+		dev = new(big.Int).Add(m, big.NewInt(100000000000000)).String()
+	}
+	mid := strings.TrimSpace(cred.MachineID)
+	if !isHexLen(mid, 64) {
+		mid = fmt.Sprintf("%x", sha256.Sum256([]byte("trae-cn-machine\x00"+mid+"\x00"+uid)))
+	}
+	return dev, mid
+}
+
+// sealAgentV3 用 AES-256-GCM 封包：key 前 8 字节 XOR pin，AAD 为秒时间戳字符串。
+func sealAgentV3(plain []byte) (bodyB64, pinHex, atStr string, err error) {
+	key, err := hex.DecodeString(agentV3BaseKey)
+	if err != nil {
+		return "", "", "", err
+	}
+	salt := make([]byte, 8)
+	nonce := make([]byte, 12)
+	if _, err = io.ReadFull(rand.Reader, salt); err != nil {
+		return "", "", "", err
+	}
+	if _, err = io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", "", "", err
+	}
+	for i := 0; i < 8; i++ {
+		key[i] ^= salt[i]
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", "", "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", "", "", err
+	}
+	atStr = fmt.Sprintf("%d", time.Now().Unix())
+	sealed := gcm.Seal(nil, nonce, plain, []byte(atStr)) // ct‖tag
+	out := append(append([]byte(nil), nonce...), sealed...)
+	return base64.StdEncoding.EncodeToString(out), hex.EncodeToString(salt), atStr, nil
+}
+
+func agentV3TextOfPart(p any) string {
+	switch v := p.(type) {
+	case string:
+		return v
+	case map[string]any:
+		t, _ := v["type"].(string)
+		if t == "text" || t == "input_text" || t == "output_text" || t == "" {
+			if s, ok := v["text"].(string); ok {
+				return s
+			}
+			if s, ok := v["content"].(string); ok {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func agentV3ContentText(c any) string {
+	if c == nil {
+		return ""
+	}
+	if s, ok := c.(string); ok {
+		return s
+	}
+	if list, ok := c.([]any); ok {
+		var parts []string
+		for _, p := range list {
+			if s := agentV3TextOfPart(p); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.TrimSpace(strings.Join(parts, "\n"))
+	}
+	return ""
+}
+
+func agentV3HasImage(m map[string]any) bool {
+	list, ok := m["content"].([]any)
+	if !ok {
+		return false
+	}
+	for _, p := range list {
+		if mp, ok := p.(map[string]any); ok {
+			t, _ := mp["type"].(string)
+			if t == "image_url" || t == "image" || t == "input_image" || mp["image_url"] != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// agentV3Flatten 把 OpenAI 消息列表展平为单个 prompt 与系统规则文本。
+func agentV3Flatten(obj map[string]any) (prompt, system string, err error) {
+	msgs, _ := obj["messages"].([]any)
+	if len(msgs) == 0 {
+		return "", "", errAgentV3Skip
+	}
+	toolNames := map[string]string{}
+	for _, mi := range msgs {
+		if m, ok := mi.(map[string]any); ok {
+			for _, tc := range agentV3MapSlice(m["tool_calls"]) {
+				fn, _ := tc["function"].(map[string]any)
+				id := fmt.Sprint(tc["id"])
+				name, _ := fn["name"].(string)
+				if id != "" && name != "" {
+					toolNames[id] = name
+				}
+			}
+		}
+	}
+	var blocks, systems []string
+	for _, mi := range msgs {
+		m, ok := mi.(map[string]any)
+		if !ok {
+			continue
+		}
+		if agentV3HasImage(m) {
+			return "", "", errAgentV3Skip
+		}
+		role := strings.ToLower(strings.TrimSpace(fmt.Sprint(m["role"])))
+		text := agentV3ContentText(m["content"])
+		switch role {
+		case "system", "developer":
+			if text != "" {
+				systems = append(systems, text)
+			}
+		case "assistant":
+			out := "Assistant: " + text
+			if text == "" {
+				out = "Assistant:"
+			}
+			for _, tc := range agentV3MapSlice(m["tool_calls"]) {
+				fn, _ := tc["function"].(map[string]any)
+				name := fmt.Sprint(fn["name"])
+				args := fn["arguments"]
+				if mArgs, ok := args.(map[string]any); ok {
+					raw, _ := json.Marshal(mArgs)
+					args = string(raw)
+				}
+				out += fmt.Sprintf("\n[Assistant called tool %s (call_id=%s) with arguments: %v]", name, fmt.Sprint(tc["id"]), args)
+			}
+			blocks = append(blocks, out)
+		case "tool", "function":
+			id := fmt.Sprint(m["tool_call_id"])
+			name := strings.TrimSpace(fmt.Sprint(m["name"]))
+			if name == "<nil>" || name == "" {
+				name = toolNames[id]
+			}
+			suffix := ""
+			if name != "" {
+				suffix = ", name=" + name
+			}
+			blocks = append(blocks, fmt.Sprintf("Tool result (call_id=%s%s):\n%s", id, suffix, text))
+		default:
+			blocks = append(blocks, fmt.Sprintf("%s: %s", role, text))
+		}
+	}
+	if len(blocks) == 0 {
+		return "", "", errAgentV3Skip
+	}
+	return strings.Join(blocks, "\n\n"), strings.Join(systems, "\n\n"), nil
+}
+
+func agentV3MapSlice(v any) []map[string]any {
+	var out []map[string]any
+	if list, ok := v.([]any); ok {
+		for _, it := range list {
+			if m, ok := it.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+	}
+	return out
+}
+
+func agentV3Tools(obj map[string]any) (mcpList []any, mcpNames map[string][]string, note string, slots []string) {
+	choice := obj["tool_choice"]
+	if s, ok := choice.(string); ok && s == "none" {
+		return []any{}, map[string][]string{}, "", agentV3Slots(nil)
+	}
+	only := ""
+	if s, ok := choice.(string); ok && s != "auto" && s != "required" && s != "any" && s != "" {
+		only = s
+	} else if cm, ok := choice.(map[string]any); ok {
+		if fn, ok := cm["function"].(map[string]any); ok {
+			only, _ = fn["name"].(string)
+		} else if n, ok := cm["name"].(string); ok {
+			only = n
+		}
+	}
+	var tools []map[string]any
+	var names []string
+	seen := map[string]bool{}
+	for _, t := range agentV3MapSlice(obj["tools"]) {
+		fn := t
+		if inner, ok := t["function"].(map[string]any); ok {
+			fn = inner
+		}
+		name, _ := fn["name"].(string)
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] || (only != "" && name != only) {
+			continue
+		}
+		seen[name] = true
+		desc, _ := fn["description"].(string)
+		schema := fn["parameters"]
+		if schema == nil {
+			schema = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		var schemaStr string
+		if s, ok := schema.(string); ok {
+			schemaStr = s
+		} else {
+			raw, _ := json.Marshal(schema)
+			schemaStr = string(raw)
+		}
+		tools = append(tools, map[string]any{
+			"name": name, "full_label": "client_" + name, "description": desc, "input_schema": schemaStr,
+		})
+		names = append(names, name)
+	}
+	if len(tools) > 0 {
+		mcpList = []any{map[string]any{
+			"server_name": "client", "defer_loading_server_name": "client", "tools": tools,
+		}}
+		mcpNames = map[string][]string{"client": names}
+		note = fmt.Sprintf("Available tools: %s.\nOnly these can be run in this conversation. Call one through run_mcp, with server_name \"client\" and tool_name exactly as written here. A call to any other name fails, even if an earlier turn made one.", strings.Join(names, ", "))
+	} else {
+		mcpList = []any{}
+		mcpNames = map[string][]string{}
+	}
+	return mcpList, mcpNames, note, agentV3Slots(names)
+}
+
+func agentV3Slots(names []string) []string {
+	out := make([]string, 16)
+	for i := 0; i < 16; i++ {
+		if i < len(names) && names[i] != "" {
+			out[i] = names[i]
+		} else {
+			out[i] = fmt.Sprintf("__trae_client_tool_slot_%d", i)
+		}
+	}
+	return out
+}
+
+func agentV3Variables(uid, devID, model, prompt, system string) map[string]any {
+	now := time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600))
+	date := now.Format("2006-01-02")
+	days := []string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}
+	stamp := now.Format("20060102") + " 00:00:00, " + days[int(now.Weekday())]
+	uniq := devID
+	if uniq == "" {
+		uniq = uid
+	}
+	var sysAny any
+	if system != "" {
+		sysAny = system
+	}
+	return map[string]any{
+		"agent_name": "Agent", "agent_type": "solo_agent", "is_solo_mode": true, "is_in_chat_mode": false, "is_in_plan_v2": true,
+		"finish_tool_name": "finish", "response_can_be_text": true, "native_function_call": true, "is_auto_mode": false,
+		"powered_by": model, "date": date, "current_time": stamp, "user_timezone": "Asia/Shanghai",
+		"workspace_folder": "", "workspace_folders": "", "workspace_rule": "", "global_rule": "", "left_turns": nil,
+		"enable_multi_agent_reader": false, "sub_agents": nil, "parent_agent_instruction": nil, "user_auto_run_prompt": nil,
+		"custom_agent_prompt": sysAny, "system_type": "Windows", "locale": "zh-cn", "language_settings": "zh-cn",
+		"environment_context": "", "os_version": "Windows 11 Pro", "available_commands": nil, "actived_environments": "",
+		"supported_environments": "", "init_env_enabled": "true", "has_terminal_info": true, "max_terminals_count": 5,
+		"available_terminals_count": 0,
+		"available_terminals":       "<available_terminal>\nNo available terminals. Running command will automatically create a new terminal.\n</available_terminal>",
+		"terminal_shell_type":       "powershell7+", "memory_info": nil, "project_chat_memory_folder": "", "chat_memory_folder": "",
+		"project_id_for_chat_memory": "", "enable_chat_memory_with_history": false, "enable_todo_list": true, "empty_todo_list": true,
+		"current_filename": "", "brand": "Trae", "hash_workspace": false, "hash_code": 0, "hash_file": 0, "hash_folder": 0,
+		"is_command": false, "identifier": "", "is_inline_chat": false, "badge_clickable": true, "workspace_path": "", "file_path": nil,
+		"is_workspace_folder_changed": false, "is_worktree": false, "home_dir": "", "unique_user_id": uniq,
+		"workspace_id": "", "user_data_dir": "", "skills_dir": nil, "vm_session_base_dir": nil, "work_dir": nil, "upload_dir": nil,
+		"design_libraries_dir": nil, "enable_terminal_tool": nil, "enable_plan_mode": nil, "language": "", "raw_input": prompt,
+		"input": prompt, "doc_type": "", "sandbox_mode_enabled": "true", "sandbox_filesystem_config": "", "sandbox_network_config": nil,
+		"ralph_loop_context": nil, "is_scheduled_task": nil,
+	}
+}
+
+func buildAgentV3Body(ctx context.Context, cred *Credential, cfg Config, rawBody []byte, catalog *catalogCache) ([]byte, string, error) {
+	modelName := requestModelName(rawBody, cfg)
+	baseModel := modelName
+	if catalog != nil {
+		resolved, err := catalog.resolve(ctx, modelName, cfg, cred)
+		if err != nil {
+			return nil, "", err
+		}
+		baseModel = resolved.ConfigName
+	}
+	baseModel = strings.TrimPrefix(baseModel, cfg.VendorID+"-")
+	baseModel = strings.TrimSuffix(baseModel, "-max")
+	baseModel = strings.TrimSuffix(baseModel, "__max")
+	baseModel = strings.TrimSuffix(baseModel, "__dev")
+
+	var obj map[string]any
+	if err := json.Unmarshal(rawBody, &obj); err != nil {
+		return nil, "", err
+	}
+	prompt, system, err := agentV3Flatten(obj)
+	if err != nil {
+		return nil, "", err
+	}
+	mcpList, mcpNames, note, slots := agentV3Tools(obj)
+	fullPrompt := prompt
+	if note != "" {
+		fullPrompt = prompt + "\n\n" + note
+	}
+	queryJSON, _ := json.Marshal([]any{map[string]any{"type": "text", "data": map[string]any{"content": fullPrompt}}})
+	uid := agentV3UserID(cred)
+	devID, _ := agentV3ChatDevice(cred, uid)
+	varsJSON, _ := json.Marshal(agentV3Variables(uid, devID, baseModel, fullPrompt, system))
+	var rawRules []any
+	if system != "" {
+		rawRules = []any{map[string]any{"file_path": "SYSTEM_INSTRUCTIONS.md", "content": system, "rule_type": "always_apply"}}
+	} else {
+		rawRules = []any{}
+	}
+
+	body := map[string]any{
+		"agent_id": nil, "tunnel_id": nil, "is_custom_model": false, "provider": "",
+		"conversation_id": newUUID(), "session_id": core.RandomHex(12),
+		"user_id": uid, "device_id": devID,
+		"ide_version": agentV3Ver, "plugin_channel": "stable_cn",
+		"agent_type": "solo_agent", "function": "solo_agent", "config_name": baseModel, "model_name": baseModel, "config_source": 1,
+		"agent_version": "v3", "mode_type": 2, "is_solo_mode": true, "session_type": "side_chat", "permission_profile_id": "auto_approval",
+		"extra":    map[string]any{"auth_token": cred.AccessToken, "user_scope": "marscode"},
+		"query":    string(queryJSON),
+		"user_input": map[string]any{
+			"id": core.RandomHex(12),
+			"messages": []any{map[string]any{"type": "text", "text_content": fullPrompt}},
+			"query":    string(queryJSON),
+		},
+		"history_id_list": []any{}, "missing_history": nil, "available_tool_list": slots,
+		"mcp_tool_list": mcpList, "mcp_tool_name": mcpNames,
+		"render_context": map[string]any{"variables": string(varsJSON), "references": map[string]any{}},
+		"request_seq": 1, "queue_id": nil, "custom_agent_list": []any{}, "custom_subagent_info": map[string]any{},
+		"extra_config": map[string]any{
+			"disable_parallel_agent": true, "enable_todo_list": true, "enable_core_memory": false,
+			"enable_ask_user_question_tool_user_config": true, "enable_init_command_user_config": false,
+			"enable_chat_memory_user_config": false, "enable_cloud_memory_client_config": false,
+			"disable_exit_plan_mode_tool": true, "visible_session_ids": nil, "hooks_configured": false,
+		},
+		"skill_list": []any{}, "skill_list_changed": false, "access_type": 0, "is_remote_req": false, "mcp_folder_base_path": "",
+		"enable_decouple_model_extra_config": true, "history_message_limit": 600,
+		"raw_rules": rawRules,
+	}
+	raw, err := json.Marshal(body)
+	return raw, baseModel, err
+}
+
+func agentV3Headers(cred *Credential, devID, mach64, pin, at string) map[string]string {
+	uid := agentV3UserID(cred)
+	trace := core.RandomHex(16)
+	span := core.RandomHex(8)
+	return map[string]string{
+		"Content-Type":           "application/json",
+		"Accept":                 "text/event-stream",
+		"User-Agent":             "TraeClient/TTNet",
+		"Authorization":          "Cloud-IDE-JWT " + cred.AccessToken,
+		"X-Cloudide-Token":       cred.AccessToken,
+		"X-Ide-Token":            cred.AccessToken,
+		"X-Uid":                  uid,
+		"X-App-Id":               "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8",
+		"App-Version":            agentV3Ver,
+		"X-App-Version":          agentV3Ver,
+		"X-Ide-Version":          agentV3Ver,
+		"X-Ide-Version-Code":     agentV3VerCode,
+		"X-App-Version-Code":     agentV3VerCode,
+		"X-Ide-Version-Type":     "stable",
+		"X-Plugin-Channel":       "stable_cn",
+		"Package-Type":           "stable_cn",
+		"X-Device-Id":            devID,
+		"X-Machine-Id":           mach64,
+		"X-Device-Type":          "windows",
+		"X-Device-Cpu":           "Intel",
+		"X-OS-Version":           "Windows 11 Pro",
+		"X-Device-Brand":         url.PathEscape("ASUS TUF Gaming A15 FA507RM_FA507RM"),
+		"Request-Traffic-Type":   "prod",
+		"X-User-Region":          "CN",
+		"X-Harness":              "1",
+		"X-Bridge-Transport":     "aha",
+		"X-Agent-Host-Type":      "0",
+		"X-Lgw-Req-Sdk-Type":     "3",
+		"X-Custom-Trace-Id":      trace,
+		"Traceparent":            "00-" + trace + "-" + span + "-01",
+		"X-Flow-Traceparent":     "04-" + trace + "-" + span + "-01",
+		"X-Request-Id":           "req_" + newUUID(),
+		"X-Trae-Request-Id":      newUUID(),
+		"X-Request-Pin":          pin,
+		"X-Requested-At":         at,
+		"X-Requested-At-Ms":      fmt.Sprintf("%d", time.Now().UnixMilli()),
+		"X-Helios":               "1:abc:def",
+		"X-Medusa":               "mabc",
+	}
+}
+
+func mergeAgentV3Args(pieces []any) map[string]any {
+	type st struct {
+		s   string
+		raw any
+		str bool
+	}
+	keys := map[string]*st{}
+	var order []string
+	for _, p := range pieces {
+		var o map[string]any
+		switch v := p.(type) {
+		case map[string]any:
+			o = v
+		case string:
+			if json.Unmarshal([]byte(v), &o) != nil {
+				continue
+			}
+		default:
+			continue
+		}
+		for k, val := range o {
+			s := keys[k]
+			if s == nil {
+				s = &st{}
+				keys[k] = s
+				order = append(order, k)
+			}
+			if vs, ok := val.(string); ok {
+				if vs == "" {
+					continue
+				}
+				s.str = true
+				if s.s != "" && strings.HasPrefix(vs, s.s) {
+					s.s = vs
+				} else {
+					s.s = s.s + vs
+				}
+			} else {
+				s.raw = val
+			}
+		}
+	}
+	_ = order
+	out := map[string]any{}
+	for k, s := range keys {
+		if s.str {
+			out[k] = s.s
+		} else if s.raw != nil {
+			out[k] = s.raw
+		}
+	}
+	return out
+}
+
+type agentV3ToolAcc struct {
+	id     string
+	name   string
+	pieces []any
+}
+
+type agentV3CallOut struct {
+	ID        string
+	Name      string
+	Arguments string
+}
+
+func agentV3FinishMap(fr string) string {
+	switch strings.ToLower(strings.TrimSpace(fr)) {
+	case "end_turn", "stop":
+		return "stop"
+	case "tool_use", "tool_calls":
+		return "tool_calls"
+	case "max_tokens", "length":
+		return "length"
+	case "content_filter":
+		return "content_filter"
+	}
+	return ""
+}
+
+// agentV3Execute 跑 Agent 任务通道；onChunk 为 nil 时返回非流式 OpenAI JSON，
+// 非 nil 时按 OpenAI chat.completion.chunk 逐块回调。outEmitted 记录已投递的流块数供上层决定是否安全回退。
+func agentV3Execute(ctx context.Context, cred *Credential, cfg Config, rawBody []byte, catalog *catalogCache, onChunk StreamChunkHandler, outEmitted *int) ([]byte, error) {
+	if cfg.Region != RegionCN || cred == nil || cred.AccessToken == "" {
+		return nil, errAgentV3Skip
+	}
+	plain, model, err := buildAgentV3Body(ctx, cred, cfg, rawBody, catalog)
+	if err != nil {
+		return nil, err
+	}
+	sealedBody, pin, at, err := sealAgentV3(plain)
+	if err != nil {
+		return nil, err
+	}
+	uid := agentV3UserID(cred)
+	devID, mach64 := agentV3ChatDevice(cred, uid)
+	headers := agentV3Headers(cred, devID, mach64, pin, at)
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, agentV3ChatHost+agentV3ChatPath, bytes.NewReader([]byte(sealedBody)))
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range headers {
+		httpReq.Header.Set(k, v)
+	}
+
+	resp, err := hostbridge.StreamClient(ctx, 0).Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("trae agent-v3 request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		return nil, fmt.Errorf("trae agent-v3 upstream status=%d msg=%s", resp.StatusCode, core.Truncate(string(raw), 256))
+	}
+
+	chunkID := "chatcmpl-" + core.RandomHex(6)
+	created := time.Now().Unix()
+	emit := func(delta map[string]any, finish any) error {
+		if onChunk == nil {
+			return nil
+		}
+		chunk := map[string]any{
+			"id": chunkID, "object": "chat.completion.chunk", "created": created, "model": model,
+			"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}},
+		}
+		raw, errM := json.Marshal(chunk)
+		if errM != nil {
+			return errM
+		}
+		if errE := onChunk(raw); errE != nil {
+			return errE
+		}
+		if outEmitted != nil {
+			*outEmitted++
+		}
+		return nil
+	}
+
+	var (
+		contentSB, reasonSB strings.Builder
+		calls               = map[string]*agentV3ToolAcc{}
+		callOrder           []string
+		usage               map[string]any
+		finish              = "stop"
+		done                bool
+		accCalls            []agentV3CallOut
+	)
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	var evName string
+	var dataLines []string
+
+	flushEvent := func() error {
+		if len(dataLines) == 0 {
+			evName = ""
+			return nil
+		}
+		data := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		ev := evName
+		evName = ""
+		dataLines = dataLines[:0]
+		if data == "" || data == "[DONE]" {
+			return nil
+		}
+		var d map[string]any
+		if err := json.Unmarshal([]byte(data), &d); err != nil {
+			return nil
+		}
+		if ev == "error" || (ev == "" && d["code"] != nil && d["thought"] == nil && d["content"] == nil && d["response"] == nil) {
+			msg := core.FirstNonEmpty(fmt.Sprint(d["message"]), fmt.Sprint(d["msg"]))
+			code := fmt.Sprint(d["code"])
+			return fmt.Errorf("trae agent-v3 stream error: code=%s msg=%s", code, msg)
+		}
+		switch ev {
+		case "thought", "output", "message":
+			delta := map[string]any{}
+			if rc, ok := d["reasoning_content"].(string); ok && rc != "" {
+				reasonSB.WriteString(rc)
+				if onChunk != nil {
+					delta["reasoning_content"] = rc
+				}
+			}
+			var txt string
+			if ev == "thought" {
+				txt, _ = d["thought"].(string)
+			} else {
+				if r, ok := d["response"].(string); ok {
+					txt = r
+				} else {
+					txt, _ = d["content"].(string)
+				}
+			}
+			if txt != "" {
+				contentSB.WriteString(txt)
+				if onChunk != nil {
+					delta["content"] = txt
+				}
+			}
+			if len(delta) > 0 {
+				return emit(delta, nil)
+			}
+		case "tool_call":
+			id := strings.TrimSpace(fmt.Sprint(firstNonNil(d["toolcall_id"], d["tool_call_id"], d["toolCallId"], "")))
+			if id == "<nil>" {
+				id = ""
+			}
+			name := strings.TrimSpace(fmt.Sprint(firstNonNil(d["tool_name"], d["name"], "")))
+			if name == "<nil>" {
+				name = ""
+			}
+			if id == "" && name == "" {
+				return nil
+			}
+			key := id
+			if key == "" {
+				key = "name:" + name
+			}
+			c := calls[key]
+			if c == nil {
+				if id == "" {
+					id = "call_" + core.RandomHex(6)
+				}
+				c = &agentV3ToolAcc{id: id}
+				calls[key] = c
+				callOrder = append(callOrder, key)
+			}
+			if id != "" {
+				c.id = id
+			}
+			if name != "" {
+				c.name = name
+			}
+			args := firstNonNil(d["arguments"], d["args"])
+			if args != nil && args != "" {
+				c.pieces = append(c.pieces, args)
+			}
+		case "token_usage":
+			if u, ok := d["usage"].(map[string]any); ok {
+				usage = mapUsage(u)
+			} else {
+				usage = mapUsage(d)
+			}
+		case "turn_completion", "done", "chat_done":
+			done = true
+			if fr, ok := d["finish_reason"].(string); ok {
+				if f := agentV3FinishMap(fr); f != "" {
+					finish = f
+				}
+			} else if sr, ok := d["stop_reason"].(string); ok {
+				if f := agentV3FinishMap(sr); f != "" {
+					finish = f
+				}
+			}
+		}
+		return nil
+	}
+
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if line == "" {
+			if err := flushEvent(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			evName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		} else if strings.HasPrefix(line, "data:") {
+			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		}
+	}
+	if err := flushEvent(); err != nil {
+		return nil, err
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	if !done {
+		return nil, errors.New("trae agent-v3 响应在 turn_completion 前结束")
+	}
+
+	// 汇总 run_mcp 解包后的工具调用
+	for _, key := range callOrder {
+		c := calls[key]
+		name, args := c.name, mergeAgentV3Args(c.pieces)
+		if name == "run_mcp" {
+			inner := strings.TrimSpace(fmt.Sprint(firstNonNil(args["tool_name"], args["name"], "")))
+			if inner != "" && inner != "<nil>" {
+				name = inner
+			}
+			innerArgs := firstNonNil(args["args"], args["arguments"])
+			if m, ok := innerArgs.(map[string]any); ok {
+				args = m
+			} else if s, ok := innerArgs.(string); ok && s != "" {
+				var m2 map[string]any
+				if json.Unmarshal([]byte(s), &m2) == nil {
+					args = m2
+				}
+			}
+		}
+		if name == "" {
+			continue
+		}
+		rawArgs, _ := json.Marshal(args)
+		accCalls = append(accCalls, agentV3CallOut{ID: c.id, Name: name, Arguments: string(rawArgs)})
+	}
+
+	if len(accCalls) > 0 && finish != "length" {
+		finish = "tool_calls"
+	}
+
+	toolCallsJSON := make([]any, 0, len(accCalls))
+	for i, c := range accCalls {
+		toolCallsJSON = append(toolCallsJSON, map[string]any{
+			"index": i, "id": c.ID, "type": "function",
+			"function": map[string]any{"name": c.Name, "arguments": c.Arguments},
+		})
+	}
+
+	if onChunk == nil {
+		if contentSB.Len() == 0 && len(accCalls) == 0 {
+			return nil, errors.New("trae agent-v3 未返回内容")
+		}
+		message := map[string]any{"role": "assistant", "content": contentSB.String(), "reasoning_content": reasonSB.String()}
+		if len(accCalls) > 0 {
+			message["tool_calls"] = toolCallsJSON
+		}
+		out := map[string]any{
+			"id": chunkID, "object": "chat.completion", "created": created, "model": model,
+			"choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": finish}},
+		}
+		if usage != nil {
+			out["usage"] = usage
+		}
+		return json.Marshal(out)
+	}
+
+	// 流式：发出工具调用、finish 与 usage
+	if len(accCalls) > 0 {
+		if err := emit(map[string]any{"tool_calls": toolCallsJSON}, nil); err != nil {
+			return nil, err
+		}
+	}
+	if err := emit(map[string]any{}, finish); err != nil {
+		return nil, err
+	}
+	if usage != nil {
+		chunk := map[string]any{
+			"id": chunkID, "object": "chat.completion.chunk", "created": created, "model": model,
+			"choices": []any{}, "usage": usage,
+		}
+		raw, _ := json.Marshal(chunk)
+		if err := onChunk(raw); err != nil {
+			return nil, err
+		}
+	}
+	return nil, nil
+}
+
+func firstNonNil(vals ...any) any {
+	for _, v := range vals {
+		if v != nil {
+			if s, ok := v.(string); ok && s == "" {
+				continue
+			}
+			return v
+		}
+	}
+	return nil
+}
+
+// agentV3PreferredKey 按账号隔离 agent-v3 优先缓存。
+func agentV3PreferredKey(cred *Credential) string {
+	if cred == nil {
+		return ""
+	}
+	return cred.UID + "|" + cred.DeviceID
+}
+
+// 日志辅助（供 adapter 记录回退命中情况）
+func logAgentV3Fallback(reason string) {
+	logger.Info("trae：llm_raw_chat 被拒/限流（%s），切换 Agent 任务通道 create_agent_task", core.Truncate(reason, 80))
 }
