@@ -1715,10 +1715,32 @@ func agentV3Execute(ctx context.Context, cred *Credential, cfg Config, rawBody [
 		return nil, errors.New("trae agent-v3 响应在 turn_completion 前结束")
 	}
 
-	// 汇总 run_mcp 解包后的工具调用
+	// 汇总 run_mcp 解包后的工具调用；上游也可能把 MCP 工具直接以 client_<name> 原生工具返回
+	declaredSet := map[string]bool{}
+	var rawObj map[string]any
+	if json.Unmarshal(rawBody, &rawObj) == nil {
+		for _, t := range agentV3MapSlice(rawObj["tools"]) {
+			fn := t
+			if inner, ok := t["function"].(map[string]any); ok {
+				fn = inner
+			}
+			if n, ok := fn["name"].(string); ok && n != "" {
+				declaredSet[n] = true
+			}
+		}
+	}
+	stripClientPrefix := func(n string) string {
+		if strings.HasPrefix(n, "client_") {
+			inner := strings.TrimPrefix(n, "client_")
+			if declaredSet[inner] || len(declaredSet) == 0 {
+				return inner
+			}
+		}
+		return n
+	}
 	for _, key := range callOrder {
 		c := calls[key]
-		name, args := c.name, mergeAgentV3Args(c.pieces)
+		name, args := stripClientPrefix(c.name), mergeAgentV3Args(c.pieces)
 		if name == "run_mcp" {
 			inner := strings.TrimSpace(fmt.Sprint(firstNonNil(args["tool_name"], args["name"], "")))
 			if inner != "" && inner != "<nil>" {
@@ -1734,6 +1756,7 @@ func agentV3Execute(ctx context.Context, cred *Credential, cfg Config, rawBody [
 				}
 			}
 		}
+		name = stripClientPrefix(name)
 		if name == "" {
 			continue
 		}
