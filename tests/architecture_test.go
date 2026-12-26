@@ -204,6 +204,7 @@ var layerRules = []layerRule{
 	{pkg: "vendors/qoder", allowlist: []string{"catalog", "core", "hostbridge", "logger"}},
 	{pkg: "vendors/raccoon", allowlist: []string{"catalog", "core", "hostbridge", "logger"}},
 	{pkg: "vendors/trae", allowlist: []string{"catalog", "core", "hostbridge", "logger"}},
+	{pkg: "vendors/traecli", allowlist: []string{"catalog", "core", "hostbridge", "logger"}},
 	{pkg: "vendors/workbuddy", allowlist: []string{"catalog", "core", "hostbridge", "logger"}},
 	{pkg: "vendors/zcode", allowlist: []string{"catalog", "core", "hostbridge", "logger"}},
 }

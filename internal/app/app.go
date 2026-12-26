@@ -19,7 +19,10 @@ import (
 )
 
 // DefaultVersion 是未注入发行版号时的版本。
-const DefaultVersion = "0.1.49"
+// DefaultVersion 是本插件上报给宿主/控制台的版本。
+// 基于官方 v0.1.86 源码构建，但包含 traecli ACP 桥接补丁，用 +traecli 标识，
+// 避免和插件商店的纯官方 v0.1.86 混淆。
+const DefaultVersion = "0.1.86+traecli"
 
 // Options 是 App 的构造参数。
 type Options struct {

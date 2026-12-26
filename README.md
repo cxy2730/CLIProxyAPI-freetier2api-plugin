@@ -20,7 +20,7 @@
 
 - 复用宿主 Anthropic `/v1/messages`、OpenAI `/v1/chat/completions` 与 OpenAI `/v1/responses` 接口，无需额外部署独立网关
 - CPA 插件 ABI/API 契约同步至 v8.1.27（Schema 13）；注册时按宿主版本协商，保留旧 schema 的降级路径
-- 支持 9 个供应商体系、15 个国内外免费额度供应商实例（AutoClaw 国内/国际与小浣熊已接入），凭证严格按供应商隔离，账号数量不设上限
+- 支持 10 个供应商体系、16 个供应商实例（含本机 TRAE CLI ACP 桥接），凭证严格按供应商隔离，账号数量不设上限
 - 所有渠道的模型清单均从上游动态获取，不展示本地编造的模型；上游不可用时明确报错，手动刷新直连上游，自定义模型别名与跨供应商同名模型自动负载均衡/故障转移
 - 控制台计费信息仅显示渠道模型目录提供的真实倍率/档位；零倍率标为免费，未提供的标为未知。模型目录自动复用 3 分钟，手动刷新直连上游，不用额度接口推算价格
 - 内嵌单页 Web 控制台：OAuth 设备授权 / 本地回调粘贴 / API Key 添加账号、账号别名、批量启停删除、额度可视化、签到、模型启停与设置（任务中心与运行日志页已移除，日志统一走宿主官方页）
@@ -47,6 +47,7 @@
 | `zcodeglobal` | ZCode 国际版 | `global` | OAuth CLI 授权（z.ai） | `zcodeglobal-*.json` |
 | `traecn` | Trae 国内版 | `cn` | OAuth 授权 | `traecn-*.json` |
 | `traeglobal` | Trae 国际版 | `global` | OAuth 授权 | `traeglobal-*.json` |
+| `traecli` | TRAE CLI（本地 ACP） | — | 复用本机 `~/.trae/cli` 登录态 | `traecli-*.json` |
 | `codearts` | CodeArts | `cn` | OAuth 授权 | `codearts-*.json` |
 | `minimaxcodecn` | MiniMax Code 国内版 | `cn` | OAuth 设备授权 | `minimaxcodecn-*.json` |
 | `minimaxcodeglobal` | MiniMax Code 国际版 | `global` | OAuth 设备授权 | `minimaxcodeglobal-*.json` |
@@ -85,6 +86,14 @@ cd CLIProxyAPI-freetier2api-plugin
 ```
 
 编译产物输出至 `dist/freetier.<so|dylib|dll>`。
+
+如需 ACP 工具桥接，还要单独构建 MCP server：
+
+```bash
+go build -tags mcpbridge -o dist/cpa-mcp-bridge.exe ./cmd/mcpbridge
+```
+
+将 `dist/cpa-mcp-bridge.exe` 放到任意固定路径，并把绝对路径填入 `plugins.configs.freetier.traecli_mcp_bridge`。
 
 ## 使用方法
 
@@ -156,7 +165,40 @@ curl http://localhost:8317/v1/messages \
 | `log_to_file` | bool | `false` | 额外把日志写入 `<state_dir>/logs/`，按天分文件 |
 | `log_to_host` | bool | `true` | 把插件日志镜像进宿主 `main.log`，CLIProxyAPI 面板的日志页可直接查看 |
 | `host_log_file` | string | 自动探测 | 宿主日志文件路径。留空时按 `state_dir` 反推 `<base>/auths/logs/main.log` 或 `<base>/logs/main.log`，都不存在则不启用 |
+| `traecli_command` | string | `traecli` | ACP 桥接启动的 CLI 命令路径 |
+| `traecli_profile` | string | 空 | 传给 `-p` 的 TRAE CLI profile |
+| `traecli_permission_mode` | string | `auto` | ACP 会话权限模式：`default` / `auto` / `bypass_permissions` |
+| `traecli_sandbox` | string | `read-only` | ACP 会话沙箱：`read-only` / `workspace-write` / `danger-full-access` |
+| `traecli_no_daemon` | bool | `false` | ACP 服务端不支持该参数；仅保留兼容旧配置，实际不会传给 `acp serve` |
+| `traecli_disallowed_tool` | string | `Bash,PowerShell,Read,Write,Edit,Glob,Grep` | 禁止 ACP 会话使用的 TRAE 内置工具（逗号分隔）；工具能力统一由 `traecli_mcp_bridge` 提供 |
+| `traecli_workdir` | string | 系统临时目录下 `cpa-traecli-acp` | ACP 子进程工作目录，建议指向空目录 |
+| `traecli_preamble` | string | 空 | 默认**不注入任何提示词约束**；仅当你明确需要时才设置额外说明（`none`/`off` 也表示关闭） |
+| `traecli_mcp_bridge` | string | 空 | 本地 MCP server 可执行文件绝对路径（构建产物 `cpa-mcp-bridge.exe`）。设置后会在 ACP `session/new` 时注册，暴露 DSH 风格的 `run_code` / `pwsh` / `write` / `read_image` 工具给 TRAE CLI |
+| `traecli_models` | string | 空 | `traecli models --json` 探测失败时的兜底模型列表（逗号分隔） |
+| `traecli_default_model` | string | 空 | ACP 启动时通过 `-c model=...` 指定的初始模型 |
+| `traecli_timeout` | duration | `30m` | 单轮对话超时；超时会重置 ACP 子进程，避免卡住的会话污染后续请求 |
+| `traecli_session_ttl` | duration | `30m` | 按 `conversation_id` 复用 ACP 会话的时长 |
 | `host_log_level` | string | `info` | 镜像到宿主日志的最低级别：`debug` / `info` / `error` |
+
+### 使用本机 TRAE CLI 作为模型后端（`traecli`）
+
+`traecli` 不解析 OAuth token，而是常驻启动 `traecli acp serve`，通过 ACP v1 的
+`session/new` / `session/prompt` 调用本机已登录的 TRAE CLI，再把增量消息转回
+OpenAI chat-completions。前置条件：本机已安装 TRAE CLI 并完成登录（`traecli login status`
+显示已登录），个人版需 Lite/Pro/Pro+/Ultra 会员。
+
+使用方法：
+
+1. 在插件控制台点「添加账号」→ 选择 **TRAE CLI（本地 ACP）**，确认即可生成虚拟凭证
+   `traecli-cli.json`（文件里不含任何 token）。
+2. 调用 `GET /v1/models` 获取模型列表；清单来自 `traecli models --json`，未登录时如实为空。
+3. 用 `traecli-cli-<模型名>` 作为 model 调用 `/v1/chat/completions`（例如 `traecli-cli-GLM-5.4`）。`cli-` 前缀用于避免与 `glm-5.4` 等裸模型名冲突；调用 CLI 前会自动剥掉。
+4. 传入相同的 `conversation_id` 可复用同一 ACP 会话，实现多轮上下文；不传则每轮新建并关闭会话。
+
+注意：默认 ACP 桥接不会把 Agent 的工具调用回传给客户端。若配置了 `traecli_mcp_bridge`，插件会注册一个本地 MCP server，把 `run_code` / `pwsh` / `write` / `read_image` 暴露给 TRAE CLI；这些工具在插件侧本地执行，任务会完成，但 DSH 不会收到中间的 `tool_calls`（只收到最终答案）。
+
+安全边界：默认以 `--permission-mode auto -s read-only` 启动，并禁用 `Bash` / `PowerShell` 工具，
+工作目录指向临时空目录；Agent 的工具调用事件不会透传给客户端。需要放宽时请显式改配置。
 
 ## 项目架构
 
