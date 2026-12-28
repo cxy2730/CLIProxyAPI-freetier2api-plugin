@@ -27,7 +27,7 @@ import (
 
 const (
 	// executorRPCTimeout 是非流式执行的内部上限（流式另有空闲控制）。
-	executorRPCTimeout = 10 * time.Minute
+	executorRPCTimeout = 30 * time.Minute
 )
 
 // executorRPCRequest 与宿主的 rpcExecutorRequest 对齐。

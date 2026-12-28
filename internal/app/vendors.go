@@ -11,6 +11,7 @@ import (
 	"freetier2api-plugin/internal/vendors/qoder"
 	"freetier2api-plugin/internal/vendors/raccoon"
 	"freetier2api-plugin/internal/vendors/trae"
+	"freetier2api-plugin/internal/vendors/traecli"
 	"freetier2api-plugin/internal/vendors/workbuddy"
 	"freetier2api-plugin/internal/vendors/zcode"
 )
@@ -25,6 +26,7 @@ func BuiltinFactories() []core.VendorFactory {
 		{Instances: qoder.Instances},
 		{Instances: raccoon.Instances},
 		{Instances: trae.Instances},
+		{Instances: traecli.Instances},
 		{Instances: workbuddy.Instances},
 		{Instances: zcode.Instances},
 	}
